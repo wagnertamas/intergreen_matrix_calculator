@@ -51,6 +51,11 @@ class LaneLoopEstimator:
         flow_alpha: az érkezési forgalom exponenciális simítási tényezője.
         discharge_wave: az oldódási hullám sebessége zöld elején [m/s]; a
             hullám által még el nem ért járművek állnak (Liu et al. 2009).
+        entry_dist: ha van belépő hurok is, annak távolsága a stopvonaltól [m].
+            Ekkor a hurkon túlnyúló sor hosszát a belépő és a stopvonali hurok
+            számlálásának különbsége adja (fúzió), nem a sokkhullám-extrapoláció.
+        upstream_storage: legfeljebb ennyi jármű fér el az advance hurok mögött
+            (a sáv geometriájából); ``None`` = nincs korlát.
         fill: ha az advance és a stopvonal közti becsült járműszám eléri a
             tárolókapacitás ennyiszeresét (pirosban), a sor elérte a hurkot.
     """
@@ -63,6 +68,8 @@ class LaneLoopEstimator:
     flow_alpha: float = 0.02
     fill: float = 1.0
     discharge_wave: float = 3.0
+    upstream_storage: float | None = None
+    entry_dist: float | None = None
 
     # belső állapot
     n_io: float = field(default=0.0, init=False)
@@ -70,6 +77,7 @@ class LaneLoopEstimator:
     extra: float = field(default=0.0, init=False)
     stop_gap: float = field(default=0.0, init=False)
     green_time: float = field(default=0.0, init=False)
+    was_green: bool = field(default=False, init=False)
     queue_at_green: float = field(default=0.0, init=False)
     total: float = field(default=0.0, init=False)
     adv_busy: int = field(default=0, init=False)
@@ -80,6 +88,8 @@ class LaneLoopEstimator:
     throughput: float = field(default=0.0, init=False)
 
     def __post_init__(self):
+        self.n_entry = 0.0
+        self._recent_entry = deque([0] * 120, maxlen=120)
         self.horizon = int(np.ceil(self.advance_dist / self.free_speed)) + 1
         self._recent = deque([0] * self.horizon, maxlen=self.horizon)  # legújabb a végén
         self.capacity = self.advance_dist / self.jam_spacing
@@ -92,8 +102,20 @@ class LaneLoopEstimator:
             return 0.0
         return float(sum(list(self._recent)[-n_sec:]))
 
-    def update(self, adv: LoopSample, stop: LoopSample, green: bool, dt: float = 1.0) -> float:
+    def _entry_transit(self) -> float:
+        """A belépő hurkon átment, de a sor végét még el nem ért járművek."""
+        tail = self.total * self.jam_spacing
+        n_sec = int(round(max(0.0, self.entry_dist - tail) / self.free_speed))
+        n_sec = min(n_sec, len(self._recent_entry))
+        return float(sum(list(self._recent_entry)[-n_sec:])) if n_sec > 0 else 0.0
+
+    def update(self, adv: LoopSample, stop: LoopSample, green: bool, dt: float = 1.0,
+               entry: LoopSample | None = None) -> float:
         """Egy másodperc feldolgozása; visszaadja a becsült sorhosszt [jármű]."""
+        fused = entry is not None and self.entry_dist is not None
+        if fused:
+            self.n_entry = max(0.0, self.n_entry + entry.rising - stop.rising)
+            self._recent_entry.append(entry.rising)
         # --- sorba / pirosba érkezők = megállások
         if adv.rising and ((not green) or self.queue > 0.5 or self.blocked):
             self.stops += adv.rising
@@ -108,6 +130,11 @@ class LaneLoopEstimator:
         if green and self.stop_gap >= self.sat_headway:
             self.n_io = min(self.n_io, in_transit)
             self.blocked, self.extra = False, 0.0
+
+        # --- piros kezdetén a túlnyúlás-állapot újraindul (a hiba nem halmozódik ciklusokon át)
+        if self.was_green and not green:
+            self.blocked, self.extra = False, 0.0
+        self.was_green = green
 
         # --- túlnyúlás (Liu et al. 2009 "A" és "B" töréspont, input-output telítődéssel kiegészítve)
         self.adv_busy = self.adv_busy + 1 if adv.occupancy >= 0.99 else 0
@@ -126,6 +153,11 @@ class LaneLoopEstimator:
                 ka = min(q / self.free_speed, 0.9 * kj)
                 self.extra += q * kj / (kj - ka) * dt
             self.extra = max(0.0, self.extra - adv.rising)   # akik átjutottak a hurkon
+            if self.upstream_storage is not None:
+                self.extra = min(self.extra, self.upstream_storage)
+            if fused:
+                # fúzió: a hurok mögötti sor = belépő IO - zóna - úton lévők
+                self.extra = max(0.0, self.n_entry - max(self.n_io, self.capacity) - self._entry_transit())
             if green and self.extra <= 0.0:
                 self.blocked = False      # B pont: a túlnyúló sor felszívódott
         if self.blocked:

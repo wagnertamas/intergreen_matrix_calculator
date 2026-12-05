@@ -60,6 +60,7 @@ p.add_argument("--advance", type=float, nargs="+", default=[30, 60, 90, 120], he
 p.add_argument("--green", type=int, nargs=3, default=[30, 10, 15], help="fix zöldidők fázisonként [s]")
 p.add_argument("--levels", nargs="+", default=list(LEVELS))
 p.add_argument("--out", default="hurokbecslo_eredmenyek")
+p.add_argument("--dump", action="store_true", help="másodpercenkénti adatok mentése (masodpercenkent.csv.gz)")
 args = p.parse_args()
 os.makedirs(args.out, exist_ok=True)
 
@@ -110,9 +111,13 @@ def run(level, seed, workdir):
 
     det_ids = [f"{ln}_{k}" for ln in lanes for k in ["stop", "entry"] + [f"adv{int(d)}" for d in args.advance]]
     prev = {d: set() for d in det_ids}
-    est = {(ln, d): LaneLoopEstimator(advance_dist=d) for ln in lanes for d in args.advance}
+    est = {(ln, d): LaneLoopEstimator(advance_dist=d, upstream_storage=(lane_len[ln] - d) / 7.0)
+           for ln in lanes for d in args.advance}
+    estf = {(ln, d): LaneLoopEstimator(advance_dist=d, entry_dist=lane_len[ln] - ENTRY_POS)
+            for ln in lanes for d in args.advance}
     eio = {ln: EntryIOEstimator() for ln in lanes}
     veh_halted = {}
+    veh_stopped_once = set()
     rows = []
     for t in range(args.duration):
         state = sched[t % cyc]
@@ -127,7 +132,7 @@ def run(level, seed, workdir):
             green = any(state[i] in "Gg" for i in lane_links[ln])
             vids = c.lane.getLastStepVehicleIDs(ln)
             vmax = c.lane.getMaxSpeed(ln)
-            halting, timeloss, new_stops = 0, 0.0, 0
+            halting, timeloss, new_stops, first_stops = 0, 0.0, 0, 0
             for v in vids:
                 sp = c.vehicle.getSpeed(v)
                 h = sp < 0.1
@@ -135,9 +140,12 @@ def run(level, seed, workdir):
                 timeloss += 1.0 - min(sp, vmax) / vmax
                 if h and not veh_halted.get(v, False):
                     new_stops += 1
+                    if v not in veh_stopped_once:
+                        veh_stopped_once.add(v)
+                        first_stops += 1
                 veh_halted[v] = h
             row = dict(level=level, seed=seed, t=t, cycle=t // cyc, lane=ln, green=green,
-                       gt_queue=halting, gt_timeloss=timeloss, gt_stops=new_stops,
+                       gt_queue=halting, gt_timeloss=timeloss, gt_stops=new_stops, gt_stopped_veh=first_stops,
                        gt_co2=c.lane.getCO2Emission(ln) / 1000.0,  # g/s
                        gt_nveh=len(vids), stop_count=samp[f"{ln}_stop"].rising,
                        io_entry=eio[ln].update(samp[f"{ln}_entry"], samp[f"{ln}_stop"]))
@@ -147,6 +155,11 @@ def run(level, seed, workdir):
                 row[f"q_{int(d)}"] = e.update(samp[f"{ln}_adv{int(d)}"], samp[f"{ln}_stop"], green)
                 row[f"s_{int(d)}"] = e.stops - st0
                 row[f"blk_{int(d)}"] = e.blocked
+                f_ = estf[(ln, d)]
+                st0 = f_.stops
+                row[f"fq_{int(d)}"] = f_.update(samp[f"{ln}_adv{int(d)}"], samp[f"{ln}_stop"], green,
+                                                entry=samp[f"{ln}_entry"])
+                row[f"fs_{int(d)}"] = f_.stops - st0
             rows.append(row)
     c.close()
     return pd.DataFrame(rows)
@@ -161,10 +174,13 @@ with tempfile.TemporaryDirectory() as wd:
             print(f"  kész: {level} seed={seed}  ({time.time() - t0:.0f} s)", flush=True)
 df = pd.concat(frames, ignore_index=True)
 df = df[df.t >= args.warmup]
+if args.dump:
+    df.to_csv(os.path.join(args.out, "masodpercenkent.csv.gz"), index=False)
 
 
 # ---------------------------------------------------------------- kiértékelés
 est_cols = {f"advance {int(d)} m": (f"q_{int(d)}", f"s_{int(d)}") for d in args.advance}
+est_cols.update({f"advance {int(d)} m + belépő": (f"fq_{int(d)}", f"fs_{int(d)}") for d in args.advance})
 est_cols["belépő IO (jelenlegi)"] = ("io_entry", None)
 
 
@@ -177,7 +193,7 @@ res = []
 for (level, ln), g in df.groupby(["level", "lane"]):
     cyc = g.groupby(["seed", "cycle"])
     gt_cyc = cyc.agg(gt_max=("gt_queue", "max"), gt_delay=("gt_queue", "sum"),
-                     gt_tl=("gt_timeloss", "sum"), gt_stops=("gt_stops", "sum"), gt_co2=("gt_co2", "sum"),
+                     gt_tl=("gt_timeloss", "sum"), gt_stops=("gt_stops", "sum"), gt_sveh=("gt_stopped_veh", "sum"), gt_co2=("gt_co2", "sum"),
                      thr=("stop_count", "sum"))
     for name, (qc, sc) in est_cols.items():
         e = cyc.agg(e_max=(qc, "max"), e_delay=(qc, "sum"), **({"e_stops": (sc, "sum")} if sc else {}))
@@ -193,6 +209,8 @@ for (level, ln), g in df.groupby(["level", "lane"]):
         if sc:
             r["stops_err_pct"] = float(100 * (m.e_stops.sum() - m.gt_stops.sum()) / max(m.gt_stops.sum(), 1))
             r["stops_r2"] = r2(m.gt_stops, m.e_stops)
+            # megállt járművek (járművenként legfeljebb egy megállás) – ezt méri a hurok
+            r["stopped_veh_err_pct"] = float(100 * (m.e_stops.sum() - m.gt_sveh.sum()) / max(m.gt_sveh.sum(), 1))
             # CO2 proxy: lineáris modell [áteresztés, megállás, sor*s] -> CO2, seed szerinti keresztvalidáció
             X = np.c_[np.ones(len(m)), m.thr, m.e_stops, m.e_delay]
             seeds = m.index.get_level_values(0)
@@ -213,7 +231,7 @@ summ = res.groupby(["level", "estimator"]).mean(numeric_only=True).reset_index()
 order = {k: i for i, k in enumerate(LEVELS)}
 summ = summ.sort_values(["level", "estimator"], key=lambda s: s.map(order) if s.name == "level" else s)
 cols = ["level", "estimator", "maxq_gt_mean", "maxq_mae", "queue_mae_s", "delay_err_pct", "delay_r2",
-        "timeloss_corr", "stops_err_pct", "stops_r2", "co2_r2_cv"]
+        "timeloss_corr", "stops_err_pct", "stopped_veh_err_pct", "stops_r2", "co2_r2_cv"]
 with open(os.path.join(args.out, "osszefoglalo.md"), "w", encoding="utf-8") as f:
     f.write(f"# Hurokbecslők validálása\n\nIdőtartam {args.duration} s (első {args.warmup} s kihagyva), "
             f"{args.seeds} seed, zöldidők {args.green}, sávátlagok.\n\n")
@@ -238,7 +256,7 @@ axes[-1].set_xlabel("idő [s] (nyugati sáv, seed 0)")
 fig.tight_layout()
 fig.savefig(os.path.join(args.out, "sorhossz_idosor.png"), dpi=130)
 
-adv = res[res.estimator.str.startswith("advance")].copy()
+adv = res[res.estimator.str.startswith("advance") & ~res.estimator.str.contains("belépő")].copy()
 adv["dist"] = adv.estimator.str.extract(r"(\d+)").astype(int)
 fig, axs = plt.subplots(1, 3, figsize=(13, 3.6))
 for level in args.levels:
