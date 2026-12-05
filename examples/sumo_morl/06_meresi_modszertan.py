@@ -207,7 +207,7 @@ def local_metrics(traj_l, loops_l, x, T):
     cr = crossings(traj_l, x)
     S = loops_l[loops_l.loop == f"S{x:g}"].set_index("veh")
     U = loops_l[loops_l.loop == f"U{x:g}"].set_index("veh")
-    D = S.join(U[["t_in", "t_out"]], rsuffix="_u", how="inner").sort_values("t_in")
+    D = S.join(U[["t_in", "t_out"]].add_suffix("_u"), how="inner").sort_values("t_in")
     D["v"] = args.dual_spacing / np.maximum(D.t_in - D.t_in_u, args.time_res)
     v_out = args.dual_spacing / np.maximum(D.t_out - D.t_out_u, args.time_res)
     ok = (D.v > LEN_VMIN) & (v_out > LEN_VMIN)          # gyorsuló/álló járműre a hossz nem mérhető (Wu & Coifman 2014)
@@ -236,7 +236,9 @@ def local_metrics(traj_l, loops_l, x, T):
         r["k_S"] = occ / args.l_eff * 1000
         on = (s.t_out - s.t_in).sum()
         r["vs_S"] = n * args.l_eff / on if n and on > 0 else np.nan
-        r["vt_S"] = r["vs_S"]
+        on_i = (s.t_out - s.t_in).values
+        on_i = on_i[on_i > 0]
+        r["vt_S"] = float(np.mean(args.l_eff / on_i)) if len(on_i) else np.nan   # járművenkénti g-faktor sebesség átlaga
         d = D[(D.t_in >= a) & (D.t_in < b)]
         r["q_D"] = r["q_S"]
         r["vt_D"] = d.v.mean() if len(d) else np.nan
@@ -263,7 +265,7 @@ def per_second_samples(loops_l, name, t_end, with_speed=False, spacing=None, up=
             occ[sec] += max(0.0, min(to, sec) - max(ti, sec - 1))
     if with_speed:
         u = loops_l[loops_l.loop == up].set_index("veh").t_in
-        s2 = s.set_index("veh").join(u, rsuffix="_u", how="inner")
+        s2 = s.set_index("veh").join(u.rename("t_in_u"), how="inner")
         v = spacing / np.maximum(s2.t_in - s2.t_in_u, args.time_res)
         for ti, vv in zip(s2.t_in.values, v.values):
             k = int(np.floor(ti)) + 1
@@ -291,7 +293,7 @@ def segment_metrics(traj_l, loops_l, green_l, x, cyc):
         est[cfg] = (Q, N, ST, B)
     # referencia másodpercenként
     seg = traj_l[traj_l.x <= x]
-    Nref = seg.groupby("t").size().reindex(range(tE + 2), fill_value=0).values
+    Nref = seg[seg.x > 3.0].groupby("t").size().reindex(range(tE + 2), fill_value=0).values
     Qref = seg[seg.v < STOP_V].groupby("t").size().reindex(range(tE + 2), fill_value=0).values
     beyond = traj_l[(traj_l.x > x) & (traj_l.x <= x + 20) & (traj_l.v < STOP_V)]
     Bref = np.zeros(tE + 2, bool)
