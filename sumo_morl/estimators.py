@@ -34,6 +34,7 @@ class LoopSample:
 
     rising: int          # felfutó élek (új járművek) száma
     occupancy: float     # foglaltság [0..1]
+    speed: float | None = None  # dupla hurokból mért legkisebb sebesség a másodpercben [m/s]
 
 
 @dataclass
@@ -54,6 +55,7 @@ class LaneLoopEstimator:
         entry_dist: ha van belépő hurok is, annak távolsága a stopvonaltól [m].
             Ekkor a hurkon túlnyúló sor hosszát a belépő és a stopvonali hurok
             számlálásának különbsége adja (fúzió), nem a sokkhullám-extrapoláció.
+        slow_speed: dupla huroknál ennél lassabb áthaladás [m/s] = a sor elérte a hurkot.
         upstream_storage: legfeljebb ennyi jármű fér el az advance hurok mögött
             (a sáv geometriájából); ``None`` = nincs korlát.
         fill: ha az advance és a stopvonal közti becsült járműszám eléri a
@@ -70,6 +72,7 @@ class LaneLoopEstimator:
     discharge_wave: float = 3.0
     upstream_storage: float | None = None
     entry_dist: float | None = None
+    slow_speed: float = 2.0
 
     # belső állapot
     n_io: float = field(default=0.0, init=False)
@@ -137,7 +140,8 @@ class LaneLoopEstimator:
         self.was_green = green
 
         # --- túlnyúlás (Liu et al. 2009 "A" és "B" töréspont, input-output telítődéssel kiegészítve)
-        self.adv_busy = self.adv_busy + 1 if adv.occupancy >= 0.99 else 0
+        slow = adv.speed is not None and adv.speed < self.slow_speed
+        self.adv_busy = self.adv_busy + 1 if (adv.occupancy >= 0.99 or slow) else 0
         full = self.n_io >= self.fill * self.capacity
         if not self.blocked and not green and (self.adv_busy >= self.block_seconds or full):
             self.blocked = True           # A pont: a sor elérte a hurkot
